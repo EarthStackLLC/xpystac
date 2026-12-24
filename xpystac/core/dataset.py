@@ -5,7 +5,7 @@ import pystac
 import xarray
 
 from xpystac._xstac_kerchunk import _stac_to_kerchunk
-from xpystac.utils import _import_optional_dependency
+from xpystac.utils import _import_optional_dependency, _is_icechunk, _media_type
 
 
 @functools.singledispatch
@@ -87,7 +87,8 @@ def _(
     dataset_assets = [
         a
         for a in obj.assets.values()
-        if a.media_type in dataset_media_types
+        if _media_type(a) in dataset_media_types
+        or _is_icechunk(a)
         or (
             allow_kerchunk
             and a.media_type == pystac.MediaType.JSON
@@ -147,10 +148,15 @@ def _(
         }
         return xarray.open_dataset(refs, **{**default_kwargs, **open_kwargs, **kwargs})
 
+    if _is_icechunk(obj):
+        from xpystac._icechunk import read_icechunk
+
+        return read_icechunk(obj)
+
     if obj.media_type == pystac.MediaType.COG:
         _import_optional_dependency("rioxarray")
         default_kwargs = {"engine": "rasterio"}
-    elif obj.media_type in ["application/vnd+zarr", "application/vnd.zarr"]:
+    elif _media_type(obj) in ["application/vnd+zarr", "application/vnd.zarr"]:
         _import_optional_dependency("zarr")
         zarr_kwargs = {}
         if "zarr:consolidated" in obj.extra_fields:
@@ -158,10 +164,6 @@ def _(
         if "zarr:zarr_format" in obj.extra_fields:
             zarr_kwargs["zarr_format"] = obj.extra_fields["zarr:zarr_format"]
         default_kwargs = {**zarr_kwargs, "engine": "zarr"}
-    elif obj.media_type == "application/vnd.zarr+icechunk":
-        from xpystac._icechunk import read_icechunk
-
-        return read_icechunk(obj)
 
     href = obj.href
     if patch_url is not None:

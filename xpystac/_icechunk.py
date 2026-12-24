@@ -115,8 +115,168 @@ def construct_virtual_containers_config(
     return config, virtual_credentials
 
 
+def _extension_storage(asset: pystac.Asset):
+    """Repository storage from the asset href and the optional ``icechunk:storage``."""
+    href = asset.get_absolute_href() or asset.href
+    scheme = urlparse(href).scheme
+    options = asset.extra_fields.get("icechunk:storage", {})
+    if scheme in ("http", "https"):
+        # icechunk rejects a trailing slash on http storage
+        return icechunk.http_storage(href.rstrip("/"))
+    if scheme == "s3":
+        # the catalog picks the endpoint, so ambient credentials are never sent;
+        # credentialed stores go through storage:schemes
+        if not options.get("anonymous"):
+            raise ValueError(
+                f"{href}: icechunk:storage must set anonymous: true; use "
+                "storage:schemes for stores that need credentials"
+            )
+        bucket, _, prefix = href.removeprefix("s3://").partition("/")
+        return icechunk.s3_storage(
+            bucket=bucket,
+            prefix=prefix.rstrip("/"),
+            region=options.get("region"),
+            endpoint_url=options.get("endpoint_url"),
+            force_path_style=options.get("force_path_style", False),
+            allow_http=(options.get("endpoint_url") or "").startswith("http://"),
+            anonymous=True,
+            from_env=False,
+        )
+    if scheme in ("file", ""):
+        return icechunk.local_filesystem_storage(unquote(urlparse(href).path))
+    raise ValueError(f"Unsupported icechunk href scheme {scheme!r} in {href!r}")
+
+
+def _origin(url: str) -> tuple[str, str, int] | None:
+    p = urlparse(url)
+    if p.scheme not in ("http", "https") or not p.hostname or p.username or p.password:
+        return None
+    return (p.scheme, p.hostname, p.port or (443 if p.scheme == "https" else 80))
+
+
+def _data_hosts(asset: pystac.Asset) -> set[tuple[str, str, int]]:
+    """Origins (scheme, host, port) of the data files of the asset's item."""
+    owner = asset.owner
+    if not isinstance(owner, pystac.Item):
+        return set()
+    return {
+        origin
+        for other in owner.assets.values()
+        if "data" in (other.roles or []) and (origin := _origin(other.href))
+    }
+
+
+def _on_data_host(prefix: str, hosts: set[tuple[str, str, int]]) -> bool:
+    return prefix.endswith("/") and _origin(prefix) in hosts
+
+
+def _repo_containers(storage, hosts: set[tuple[str, str, int]]) -> list[dict]:
+    """The repository's own containers, for an asset that lists none.
+
+    The ESGF aggregated_assets v1.0.0 format has no container field. Only http(s)
+    containers on the origin of one of the item's data files are authorized.
+    """
+    containers = icechunk.Repository.open(storage).config.virtual_chunk_containers or {}
+    kept = []
+    for container in containers.values():
+        if _on_data_host(container.url_prefix, hosts):
+            kept.append({"url_prefix": container.url_prefix})
+        else:
+            warnings.warn(
+                f"not authorizing {container.url_prefix}: not on the origin of a "
+                "data file of the item"
+            )
+    return kept
+
+
+def _extension_containers(asset: pystac.Asset, storage=None):
+    """Repository config and credentials for ``icechunk:virtual_chunk_containers``.
+
+    Only the prefixes the asset lists are authorized; the catalog is trusted. An
+    asset without the field (ESGF aggregated_assets format) authorizes the
+    repository's own containers on the origin of one of the item's data files.
+    """
+    config = icechunk.RepositoryConfig.default()
+    credentials = {}
+    href = asset.get_absolute_href() or asset.href
+    repo_is_local = urlparse(href).scheme in ("file", "")
+    listed = asset.extra_fields.get("icechunk:virtual_chunk_containers")
+    if listed is None and storage is not None:
+        listed = _repo_containers(storage, _data_hosts(asset))
+    for container in listed or []:
+        prefix = container["url_prefix"]
+        creds = container.get("credentials", {})
+        kind = creds.get("type") or urlparse(prefix).scheme
+        if kind in ("http", "https"):
+            store, cred = icechunk.http_store(), icechunk.credentials.HttpAccess
+        elif kind == "s3":
+            if not creds.get("anonymous"):
+                raise ValueError(
+                    f"container {prefix}: only anonymous s3 containers are read "
+                    "from icechunk fields; use storage:schemes for credentials"
+                )
+            store = icechunk.s3_store(
+                region=creds.get("region"), endpoint_url=creds.get("endpoint_url")
+            )
+            cred = icechunk.s3_anonymous_credentials()
+        elif kind in ("local", "file"):
+            # a remote catalog must not authorize local paths
+            if not repo_is_local:
+                raise ValueError(f"container {prefix}: local container on a remote repo")
+            store = icechunk.local_filesystem_store(unquote(urlparse(prefix).path))
+            cred = getattr(icechunk.credentials, "LocalFileSystemAccess", None)
+        else:
+            raise ValueError(f"Unsupported virtual chunk container type {kind!r}")
+        config.set_virtual_chunk_container(icechunk.VirtualChunkContainer(prefix, store))
+        credentials[prefix] = cred
+    return config, icechunk.containers_credentials(credentials)
+
+
+def _extension_session_kwargs(asset: pystac.Asset) -> dict:
+    """``icechunk:snapshot_id`` wins over ``icechunk:tag`` over ``icechunk:branch``."""
+    for key in ("snapshot_id", "tag", "branch"):
+        if value := asset.extra_fields.get(f"icechunk:{key}"):
+            return {key: value}
+    return {"branch": "main"}
+
+
+# Demo marker of cmip7-internal, not an extension field: the store has native
+# partial chunks and needs zarr's array.rectilinear_chunks.
+RECTILINEAR_MARKER = "cmip7virt:rectilinear_chunks"
+
+
+def read_icechunk_extension(asset: pystac.Asset) -> xr.Dataset:
+    """Read an asset described by the icechunk fields alone (no ``storage:*``).
+
+    Also reads an asset in the ESGF aggregated_assets v1.0.0 format: an
+    ``application/vnd.icechunk`` asset with an s3 href and ``icechunk:storage``,
+    or an https href, without a snapshot pin or a container list.
+    """
+    import zarr
+
+    storage = _extension_storage(asset)
+    config, credentials = _extension_containers(asset, storage)
+    repo = icechunk.Repository.open(
+        storage=storage,
+        config=config,
+        authorize_virtual_chunk_access=credentials,
+    )
+    session = repo.readonly_session(**_extension_session_kwargs(asset))
+    zarr_config = {}
+    if asset.extra_fields.get(RECTILINEAR_MARKER):
+        zarr_config["array.rectilinear_chunks"] = True
+    with zarr.config.set(zarr_config):
+        ds = xr.open_zarr(session.store, zarr_format=3, consolidated=False)
+    ds.encoding["icechunk_snapshot_id"] = session.snapshot_id
+    return ds
+
+
 def read_icechunk(asset: pystac.Asset) -> xr.Dataset:
     """Read a icechunk asset
+
+    An asset without ``storage:refs`` is read from its icechunk fields
+    (``icechunk:snapshot_id``, ``icechunk:virtual_chunk_containers``,
+    ``icechunk:storage``) and its href; see ``read_icechunk_extension``.
 
     The asset's parent must contain:
      * "storage:schemes" where at least one key matches "storage:ref" in the asset
@@ -124,6 +284,9 @@ def read_icechunk(asset: pystac.Asset) -> xr.Dataset:
     For virtual assets the parent must contain:
      * another asset that matches the key in the primary asset's ["vrt:hrefs"] list
     """
+    if "storage:refs" not in asset.extra_fields:
+        return read_icechunk_extension(asset)
+
     # --- Get storage schemes off the parent
     owner = asset.owner
     if isinstance(owner, pystac.Item):
